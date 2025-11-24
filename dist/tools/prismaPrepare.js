@@ -5,17 +5,16 @@ import { ensurePrismaPhpProject } from "../utils/project.js";
 import { safeExec } from "../utils/exec.js";
 // ✅ Prisma PHP supports only these three:
 const ProviderEnum = z.enum(["postgresql", "mysql", "sqlite"]);
-// Expose a ZodRawShape to the MCP tool (NOT a z.object)
 const InputShape = {
     provider: ProviderEnum.optional(),
     dbUrl: z.string().min(1).optional(),
-    updateEnv: z.boolean().optional(), // defaults to true if provider is passed
-    updateSchemaProvider: z.boolean().optional(), // default true
-    migrate: z.boolean().optional(), // default true
-    migrateName: z.string().min(1).optional(), // default "init" on first run
-    dbPush: z.boolean().optional(), // use prisma db push instead of migrate dev
-    createDb: z.boolean().optional(), // --create-db
-    generate: z.boolean().optional(), // default true
+    updateEnv: z.boolean().optional(),
+    updateSchemaProvider: z.boolean().optional(),
+    migrate: z.boolean().optional(),
+    migrateName: z.string().min(1).optional(),
+    dbPush: z.boolean().optional(),
+    createDb: z.boolean().optional(),
+    generate: z.boolean().optional(),
     extraMigrateArgs: z.array(z.string()).optional(),
     extraGenerateArgs: z.array(z.string()).optional(),
 };
@@ -76,18 +75,34 @@ function urlMatchesProvider(url, provider) {
     return false;
 }
 /**
- * Canonicalize the datasource block:
- * - remove any existing `provider = ...` and `url = ...` lines
- * - insert exactly one of each with correct indentation
- * - keep any other lines (e.g., shadowDatabaseUrl) untouched
- * Result:
- * datasource db {
- *   provider = "<provider>"
- *   url      = env("DATABASE_URL")
- *   ...
- * }
+ * Prisma v7: Ensure prisma.config.ts exists with proper structure
  */
-function syncDatasourceBlock(schemaPath, provider) {
+function ensurePrismaConfig(root) {
+    const configPath = path.join(root, "prisma.config.ts");
+    if (!fs.existsSync(configPath)) {
+        const defaultConfig = `import { defineConfig, env } from "prisma/config";
+import "dotenv/config";
+
+export default defineConfig({
+  schema: "prisma/schema.prisma",
+  migrations: {
+    path: "prisma/migrations",
+  },
+  datasource: {
+    url: env("DATABASE_URL"),
+  },
+});
+`;
+        fs.writeFileSync(configPath, defaultConfig, "utf8");
+        return true; // created
+    }
+    return false; // already exists
+}
+/**
+ * Prisma v7: Update only the provider in schema.prisma
+ * (url is now configured in prisma.config.ts, not schema.prisma)
+ */
+function syncDatasourceProvider(schemaPath, provider) {
     if (!fs.existsSync(schemaPath)) {
         throw new Error(`schema.prisma not found at ${schemaPath}`);
     }
@@ -97,18 +112,17 @@ function syncDatasourceBlock(schemaPath, provider) {
         throw new Error(`Could not find 'datasource db { ... }' block in ${schemaPath}`);
     }
     const updated = src.replace(dsRe, (_full, open, body, close) => {
-        // remove provider and url lines
-        let cleaned = body
-            .replace(/^\s*provider\s*=\s*["'][^"']*["']\s*$(\r?\n)?/gm, "")
-            .replace(/^\s*url\s*=\s*.+$(\r?\n)?/gm, "");
-        // indentation (use first non-empty line or 2 spaces)
+        // Remove existing provider line
+        let cleaned = body.replace(/^\s*provider\s*=\s*["'][^"']*["']\s*$(\r?\n)?/gm, "");
+        // Remove url line if it exists (legacy from Prisma v6)
+        cleaned = cleaned.replace(/^\s*url\s*=\s*.+$(\r?\n)?/gm, "");
+        // Detect indentation from remaining lines
         const indentMatch = cleaned.match(/^\s*(?=\S)/m);
         const indent = indentMatch ? indentMatch[0] : "  ";
         const providerLine = `${indent}provider = "${provider}"\n`;
-        const urlLine = `${indent}url      = env("DATABASE_URL")\n`;
-        // avoid extra blank lines at top
+        // Avoid extra blank lines at top
         cleaned = cleaned.replace(/^\s*(\r?\n)?/, "");
-        return `${open}${providerLine}${urlLine}${cleaned}${close}`;
+        return `${open}${providerLine}${cleaned}${close}`;
     });
     fs.writeFileSync(schemaPath, updated, "utf8");
 }
@@ -124,13 +138,13 @@ function hasMigrations(prismaDir) {
 /* ───────────────── tool ───────────────── */
 export function registerPrismaPrepare(server, ctx) {
     server.registerTool("pp.prisma.prepare", {
-        title: "Prepare database (Prisma)",
-        description: "Checks prisma enabled in prisma-php.json, aligns provider + env URL, canonicalizes datasource, runs migrate/db push, then ppo generate.",
+        title: "Prepare database (Prisma v7)",
+        description: "Checks prisma enabled, ensures prisma.config.ts exists, aligns provider + env URL, updates schema, runs migrate/db push, then ppo generate.",
         inputSchema: InputShape,
     }, async (raw) => {
         const args = InputObject.parse(raw);
         try {
-            // 0) Verify Prisma PHP project and feature flag first
+            // 0) Verify Prisma PHP project and feature flag
             ensurePrismaPhpProject(ctx);
             const prismaEnabled = ctx.CONFIG?.prisma === true;
             if (!prismaEnabled) {
@@ -150,16 +164,15 @@ export function registerPrismaPrepare(server, ctx) {
             const prismaDir = path.join(root, "prisma");
             const schemaPath = path.join(prismaDir, "schema.prisma");
             const envPath = path.join(root, ".env");
-            // Defaults: if user passed provider, default updateEnv=true; otherwise keep false.
             const updateEnv = args.updateEnv ?? !!args.provider;
             // 1) ENV + provider resolution
             const env = readEnv(envPath);
             const urlInEnv = args.dbUrl ?? env.DATABASE_URL;
             let provider = args.provider ?? inferProviderFromUrl(urlInEnv);
             if (!provider && updateEnv)
-                provider = "sqlite"; // quick-start default
+                provider = "sqlite";
             const steps = [];
-            // Ensure we have a URL in .env aligned with provider
+            // Ensure DATABASE_URL exists in .env
             if (!urlInEnv) {
                 if (updateEnv) {
                     if (!provider) {
@@ -179,13 +192,12 @@ export function registerPrismaPrepare(server, ctx) {
                         steps.push(`.env: set DATABASE_URL="${defaultSqlite}"`);
                     }
                     else {
-                        // don't invent credentials for mysql/postgres
                         return {
                             isError: true,
                             content: [
                                 {
                                     type: "text",
-                                    text: `DATABASE_URL is missing. Provide a valid URL for ${provider} (or switch to sqlite), ` +
+                                    text: `DATABASE_URL is missing. Provide a valid URL for ${provider}, ` +
                                         `e.g. postgresql://user:pass@localhost:5432/mydb?schema=public`,
                                 },
                             ],
@@ -214,7 +226,7 @@ export function registerPrismaPrepare(server, ctx) {
                         content: [
                             {
                                 type: "text",
-                                text: "Unable to infer provider from DATABASE_URL. Pass `provider` (postgresql | mysql | sqlite).",
+                                text: "Unable to infer provider from DATABASE_URL. Pass `provider`.",
                             },
                         ],
                     };
@@ -236,16 +248,20 @@ export function registerPrismaPrepare(server, ctx) {
                             content: [
                                 {
                                     type: "text",
-                                    text: `Your DATABASE_URL "${urlInEnv}" does not match provider "${provider}". ` +
-                                        `Expected something like: ${want}\n` +
-                                        `Fix .env or pass { dbUrl: "…" }.`,
+                                    text: `DATABASE_URL "${urlInEnv}" doesn't match provider "${provider}". ` +
+                                        `Expected: ${want}`,
                                 },
                             ],
                         };
                     }
                 }
             }
-            // 2) Canonicalize datasource: provider + url = env("DATABASE_URL")
+            // 2) Prisma v7: Ensure prisma.config.ts exists
+            const configCreated = ensurePrismaConfig(root);
+            if (configCreated) {
+                steps.push("prisma.config.ts: created with datasource.url = env('DATABASE_URL')");
+            }
+            // 3) Update schema.prisma: only provider (url now in prisma.config.ts)
             if (args.updateSchemaProvider !== false) {
                 if (!provider) {
                     return {
@@ -258,10 +274,10 @@ export function registerPrismaPrepare(server, ctx) {
                         ],
                     };
                 }
-                syncDatasourceBlock(schemaPath, provider);
-                steps.push(`schema.prisma: canonicalized datasource (provider="${provider}", url=env("DATABASE_URL"))`);
+                syncDatasourceProvider(schemaPath, provider);
+                steps.push(`schema.prisma: set provider="${provider}" (url in prisma.config.ts)`);
             }
-            // 3) migrate or db push
+            // 4) migrate or db push
             const doMigrate = args.migrate !== false && !args.dbPush;
             const doDbPush = !!args.dbPush;
             if (doDbPush) {
@@ -301,7 +317,7 @@ export function registerPrismaPrepare(server, ctx) {
                     };
                 steps.push(`prisma migrate dev: completed${migrateName ? ` (name: ${migrateName})` : ""}`);
             }
-            // 4) generate PHP classes
+            // 5) generate PHP classes
             if (args.generate !== false) {
                 const extra = Array.isArray(args.extraGenerateArgs)
                     ? args.extraGenerateArgs
@@ -316,10 +332,14 @@ export function registerPrismaPrepare(server, ctx) {
                 steps.push("ppo generate: completed");
             }
             const summary = [
+                `✅ Prisma v7 preparation complete`,
                 `Provider: ${provider}`,
-                `Schema: ${path.relative(root, schemaPath)}`,
-                `Env: ${path.relative(root, envPath)}`,
-                ...steps,
+                `Config: prisma.config.ts (datasource.url)`,
+                `Schema: ${path.relative(root, schemaPath)} (provider only)`,
+                `Env: ${path.relative(root, envPath)} (DATABASE_URL)`,
+                "",
+                "Steps performed:",
+                ...steps.map((s) => `  • ${s}`),
             ].join("\n");
             return { content: [{ type: "text", text: summary }] };
         }
