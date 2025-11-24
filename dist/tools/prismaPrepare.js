@@ -13,7 +13,6 @@ const InputShape = {
     migrate: z.boolean().optional(),
     migrateName: z.string().min(1).optional(),
     dbPush: z.boolean().optional(),
-    createDb: z.boolean().optional(),
     generate: z.boolean().optional(),
     extraMigrateArgs: z.array(z.string()).optional(),
     extraGenerateArgs: z.array(z.string()).optional(),
@@ -75,7 +74,7 @@ function urlMatchesProvider(url, provider) {
     return false;
 }
 /**
- * Prisma v7: Ensure prisma.config.ts exists with proper structure
+ * Prisma: Ensure prisma.config.ts exists with proper structure
  */
 function ensurePrismaConfig(root) {
     const configPath = path.join(root, "prisma.config.ts");
@@ -99,7 +98,28 @@ export default defineConfig({
     return false; // already exists
 }
 /**
- * Prisma v7: Update only the provider in schema.prisma
+ * Extract the current provider from schema.prisma
+ */
+function getSchemaProvider(schemaPath) {
+    if (!fs.existsSync(schemaPath))
+        return undefined;
+    const src = fs.readFileSync(schemaPath, "utf8");
+    const dsRe = /datasource\s+db\s*{\s*([\s\S]*?)\s*}/m;
+    const match = src.match(dsRe);
+    if (!match)
+        return undefined;
+    const body = match[1];
+    const providerMatch = body?.match(/provider\s*=\s*["']([^"']+)["']/);
+    if (!providerMatch)
+        return undefined;
+    const val = providerMatch[1];
+    if (val === "postgresql" || val === "mysql" || val === "sqlite") {
+        return val;
+    }
+    return undefined;
+}
+/**
+ * Prisma: Update only the provider in schema.prisma
  * (url is now configured in prisma.config.ts, not schema.prisma)
  */
 function syncDatasourceProvider(schemaPath, provider) {
@@ -138,7 +158,7 @@ function hasMigrations(prismaDir) {
 /* ───────────────── tool ───────────────── */
 export function registerPrismaPrepare(server, ctx) {
     server.registerTool("pp.prisma.prepare", {
-        title: "Prepare database (Prisma v7)",
+        title: "Prepare database (Prisma)",
         description: "Checks prisma enabled, ensures prisma.config.ts exists, aligns provider + env URL, updates schema, runs migrate/db push, then ppo generate.",
         inputSchema: InputShape,
     }, async (raw) => {
@@ -187,7 +207,7 @@ export function registerPrismaPrepare(server, ctx) {
                         };
                     }
                     if (provider === "sqlite") {
-                        const defaultSqlite = "file:./dev.db";
+                        const defaultSqlite = "file:./prisma/dev.db";
                         writeEnvValue(envPath, "DATABASE_URL", defaultSqlite);
                         steps.push(`.env: set DATABASE_URL="${defaultSqlite}"`);
                     }
@@ -233,13 +253,13 @@ export function registerPrismaPrepare(server, ctx) {
                 }
                 if (!urlMatchesProvider(urlInEnv, provider)) {
                     if (updateEnv && provider === "sqlite") {
-                        const defaultSqlite = "file:./dev.db";
+                        const defaultSqlite = "file:./prisma/dev.db";
                         writeEnvValue(envPath, "DATABASE_URL", defaultSqlite);
                         steps.push(`.env: corrected DATABASE_URL to "${defaultSqlite}" for sqlite`);
                     }
                     else {
                         const want = provider === "sqlite"
-                            ? "file:./dev.db"
+                            ? "file:./prisma/dev.db"
                             : provider === "postgresql"
                                 ? "postgresql://user:pass@localhost:5432/mydb?schema=public"
                                 : "mysql://user:pass@localhost:3306/mydb";
@@ -249,7 +269,8 @@ export function registerPrismaPrepare(server, ctx) {
                                 {
                                     type: "text",
                                     text: `DATABASE_URL "${urlInEnv}" doesn't match provider "${provider}". ` +
-                                        `Expected: ${want}`,
+                                        `Expected: ${want}\n` +
+                                        `Fix .env or pass the correct { dbUrl }`,
                                 },
                             ],
                         };
@@ -261,7 +282,7 @@ export function registerPrismaPrepare(server, ctx) {
             if (configCreated) {
                 steps.push("prisma.config.ts: created with datasource.url = env('DATABASE_URL')");
             }
-            // 3) Update schema.prisma: only provider (url now in prisma.config.ts)
+            // 3) Update schema.prisma provider if requested
             if (args.updateSchemaProvider !== false) {
                 if (!provider) {
                     return {
@@ -277,7 +298,34 @@ export function registerPrismaPrepare(server, ctx) {
                 syncDatasourceProvider(schemaPath, provider);
                 steps.push(`schema.prisma: set provider="${provider}" (url in prisma.config.ts)`);
             }
-            // 4) migrate or db push
+            // 4) CRITICAL: Verify provider sync before running migrate
+            const schemaProvider = getSchemaProvider(schemaPath);
+            if (schemaProvider && schemaProvider !== provider) {
+                return {
+                    isError: true,
+                    content: [
+                        {
+                            type: "text",
+                            text: `❌ Provider mismatch!\n` +
+                                `  • schema.prisma has: "${schemaProvider}"\n` +
+                                `  • DATABASE_URL expects: "${provider}"\n\n` +
+                                `Run with { updateSchemaProvider: true } to sync them, or fix manually.`,
+                        },
+                    ],
+                };
+            }
+            if (!schemaProvider) {
+                return {
+                    isError: true,
+                    content: [
+                        {
+                            type: "text",
+                            text: "Could not detect provider in schema.prisma. Please add a datasource block.",
+                        },
+                    ],
+                };
+            }
+            // 5) migrate or db push
             const doMigrate = args.migrate !== false && !args.dbPush;
             const doDbPush = !!args.dbPush;
             if (doDbPush) {
@@ -299,13 +347,13 @@ export function registerPrismaPrepare(server, ctx) {
                 const extra = Array.isArray(args.extraMigrateArgs)
                     ? args.extraMigrateArgs
                     : [];
+                // Note: --create-db flag removed in Prisma v7
                 const cmd = [
                     "npx",
                     "-y",
                     "prisma",
                     "migrate",
                     "dev",
-                    ...(args.createDb ? ["--create-db"] : []),
                     ...(migrateName ? ["--name", migrateName] : []),
                     ...extra,
                 ].join(" ");
@@ -317,7 +365,7 @@ export function registerPrismaPrepare(server, ctx) {
                     };
                 steps.push(`prisma migrate dev: completed${migrateName ? ` (name: ${migrateName})` : ""}`);
             }
-            // 5) generate PHP classes
+            // 6) generate PHP classes
             if (args.generate !== false) {
                 const extra = Array.isArray(args.extraGenerateArgs)
                     ? args.extraGenerateArgs

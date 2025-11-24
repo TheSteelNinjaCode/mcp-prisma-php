@@ -208,7 +208,7 @@ ${htmlContent}
     </nav>
     
     <!-- Child routes render here -->
-    <?= MainLayout::$childLayoutChildren; ?>
+    <?= MainLayout::$children; ?>
   </div>
 </div>
 `.trim()
@@ -225,7 +225,7 @@ ${htmlContent}
     </nav>
     
     <!-- Child routes render here -->
-    <?= MainLayout::$childLayoutChildren; ?>
+    <?= MainLayout::$children; ?>
   </div>
 </div>
 `.trim();
