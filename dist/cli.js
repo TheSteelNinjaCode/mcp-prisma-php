@@ -50,15 +50,15 @@ async function cmdInit() {
     const rootArg = getFlag("root") || process.cwd();
     const ROOT = findRoot(rootArg);
     // 1) Scaffold copilot-instructions.md at project root
-    const srcCopilot = path.join(TEMPLATES_DIR, "copilot-instructions.md");
-    const dstCopilot = path.join(ROOT, "copilot-instructions.md");
+    const srcCopilot = path.join(TEMPLATES_DIR, ".github", "copilot-instructions.md");
+    const dstCopilot = path.join(ROOT, ".github", "copilot-instructions.md");
     copyFileSafe(srcCopilot, dstCopilot, { force });
     // 2) Scaffold .vscode/mcp.json
-    const srcMcp = path.join(TEMPLATES_DIR, "vscode", "mcp.json");
+    const srcMcp = path.join(TEMPLATES_DIR, ".vscode", "mcp.json");
     const dstMcp = path.join(ROOT, ".vscode", "mcp.json");
     copyFileSafe(srcMcp, dstMcp, { force });
     // 2.5) .vscode/settings.json (copy the template)
-    const srcSettingsTpl = path.join(TEMPLATES_DIR, "vscode", "settings.json");
+    const srcSettingsTpl = path.join(TEMPLATES_DIR, ".vscode", "settings.json");
     const dstSettings = path.join(ROOT, ".vscode", "settings.json");
     if (fs.existsSync(srcSettingsTpl)) {
         copyFileSafe(srcSettingsTpl, dstSettings, { force });
@@ -83,7 +83,7 @@ async function cmdInit() {
         }
         const key = "github.copilot.chat.workspaceInstructions";
         if (!settings[key]) {
-            settings[key] = "${workspaceFolder}/copilot-instructions.md";
+            settings[key] = "${workspaceFolder}/.github/copilot-instructions.md";
             fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
             fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2));
             logOk(`Added ${key} to .vscode/settings.json`);
