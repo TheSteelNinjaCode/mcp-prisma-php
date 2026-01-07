@@ -63,12 +63,17 @@ function parseRoutePattern(route) {
 export function registerCreateRoute(server, ctx) {
     server.registerTool("pp.route.create", {
         title: "Create Route",
-        description: "Creates routes following Prisma PHP conventions. Supports static routes, route groups (admin), private folders (_components), dynamic routes ([slug], [...slug]), and API handlers. Creates index.php (pages) or route.php (APIs) based on backendOnly config.",
+        description: "Creates routes following Prisma PHP conventions. Supports static routes, route groups (admin), private folders (_components), dynamic routes ([slug], [...slug]), and API handlers. Creates index.php (pages) or route.php (APIs). Layouts (layout.php) are NOT created by default and must be explicitly requested.",
         inputSchema: {
-            route: z.string(), // e.g., "dashboard", "(admin)/users", "blog/[slug]", "_components/Card"
+            route: z
+                .string()
+                .describe("The route path, e.g., 'dashboard', '(admin)/users'"),
             title: z.string().optional(),
             description: z.string().optional(),
-            withLayout: z.boolean().optional(), // Create layout.php for shared UI
+            withLayout: z
+                .boolean()
+                .default(false)
+                .describe("Explicitly create a nested layout.php. Defaults to false. Only set to true if this route serves as a parent layout for child routes."),
             apiHandler: z.boolean().optional(), // Force route.php creation (overrides backendOnly)
             force: z.boolean().optional(),
         },
@@ -86,7 +91,8 @@ export function registerCreateRoute(server, ctx) {
             const { segments, urlPath } = parseRoutePattern(routeInput);
             // 3) Determine file creation strategy
             const createApiHandler = args.apiHandler || backendOnly;
-            const withLayout = !!args.withLayout && !createApiHandler; // layouts only for pages
+            // Strict check: only create layout if explicitly requested and not an API handler
+            const withLayout = args.withLayout === true && !createApiHandler;
             const force = !!args.force;
             // 4) Build file paths
             const folderPath = isHome
@@ -191,7 +197,7 @@ MainLayout::$description = '${phpEscape(description)}';
 ${htmlContent}
 `;
             }
-            // 7) Generate layout content if requested
+            // 7) Generate layout content ONLY if explicitly requested
             let layoutContent = null;
             if (withLayout) {
                 const layoutHtml = usingTailwind
@@ -206,7 +212,7 @@ ${htmlContent}
         <!-- Add navigation items -->
       </div>
     </nav>
-    
+
     <!-- Child routes render here -->
     <?= MainLayout::$children; ?>
   </div>
@@ -287,7 +293,7 @@ ${layoutHtml}
                     hasPrivate && "Private folders (_name) are excluded from routing",
                     hasDynamic &&
                         "Dynamic params available via Request::$dynamicParams",
-                    withLayout && "Layout provides shared UI for this route section",
+                    withLayout && "Layout layout.php created for shared nested UI",
                 ].filter(Boolean),
             };
             return {
